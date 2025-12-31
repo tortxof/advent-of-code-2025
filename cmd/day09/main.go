@@ -5,8 +5,10 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 func ReadData(path string) ([]util.Point2D, error) {
@@ -118,13 +120,28 @@ func main() {
 	outside := util.FloodFill(&floorTiles, util.Point2D{X: 0, Y: 0})
 
 	fmt.Println("Flood fill apply...")
-	for y := range outside {
-		for x := range outside[y] {
-			if !outside[y][x] {
-				floorTiles[y][x] = 255
-			}
+	var wg sync.WaitGroup
+	numWorkers := runtime.NumCPU()
+	rowsPerWorker := len(outside) / numWorkers
+	for w := range numWorkers {
+		startY := w * rowsPerWorker
+		endY := startY + rowsPerWorker
+		if w == numWorkers-1 {
+			endY = len(outside)
 		}
+		wg.Add(1)
+		go func(startY, endY int) {
+			defer wg.Done()
+			for y := startY; y < endY; y++ {
+				for x := range outside[y] {
+					if !outside[y][x] {
+						floorTiles[y][x] = 255
+					}
+				}
+			}
+		}(startY, endY)
 	}
+	wg.Wait()
 
 	fmt.Println("Looking for largest rectangle...")
 	largestRectInside := [3]int{0, 0, 0}

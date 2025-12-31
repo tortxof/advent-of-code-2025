@@ -1,11 +1,13 @@
 package util
 
 import (
+	"context"
 	"fmt"
 	"image"
-	"image/color"
 	"image/png"
 	"os"
+	"runtime"
+	"sync"
 )
 
 type Image [][]byte
@@ -96,15 +98,43 @@ func RectInArea(img *Image, pointA, pointB Point2D, color byte) bool {
 		}
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+
+	bailChan := make(chan bool, 32)
 	for x := minX; x <= maxX; x++ {
-		for y := minY; y <= maxY; y++ {
-			if (*img)[y][x] != color {
-				return false
+		wg.Add(1)
+		go func(x int) {
+			defer wg.Done()
+			for y := minY; y <= maxY; y++ {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+					if (*img)[y][x] != color {
+						cancel()
+						bailChan <- false
+						return
+					}
+				}
 			}
-		}
+		}(x)
 	}
 
-	return true
+	doneChan := make(chan struct{})
+	go func() {
+		wg.Wait()
+		doneChan <- struct{}{}
+	}()
+
+	select {
+	case <-bailChan:
+		return false
+	case <-doneChan:
+		return true
+	}
 }
 
 func DrawRectangle(img *Image, pointA, pointB Point2D, color byte) {
@@ -113,11 +143,30 @@ func DrawRectangle(img *Image, pointA, pointB Point2D, color byte) {
 	maxY := max(pointA.Y, pointB.Y)
 	minY := min(pointA.Y, pointB.Y)
 
-	for x := minX; x <= maxX; x++ {
-		for y := minY; y <= maxY; y++ {
-			(*img)[y][x] = color
+	var wg sync.WaitGroup
+
+	numWorkers := runtime.NumCPU()
+	rowsPerWorker := (maxY - minY) / numWorkers
+
+	for w := range numWorkers {
+		startY := (w * rowsPerWorker) + minY
+		endY := startY + rowsPerWorker
+		if w == numWorkers-1 {
+			endY = maxY + 1
 		}
+		wg.Add(1)
+		go func(startY, endY int) {
+			defer wg.Done()
+
+			for y := startY; y < endY; y++ {
+				for x := minX; x <= maxX; x++ {
+					(*img)[y][x] = color
+				}
+			}
+		}(startY, endY)
 	}
+
+	wg.Wait()
 }
 
 func SavePng(img Image, path string) error {
@@ -132,11 +181,25 @@ func SavePng(img Image, path string) error {
 
 	imgOut := image.NewGray(image.Rect(0, 0, width, height))
 
-	for y := range height {
-		for x := range width {
-			imgOut.Set(x, y, color.Gray{img[y][x]})
+	var wg sync.WaitGroup
+	numWorkers := runtime.NumCPU()
+	rowsPerWorker := height / numWorkers
+	for w := range numWorkers {
+		startY := w * rowsPerWorker
+		endY := startY + rowsPerWorker
+		if w == numWorkers-1 {
+			endY = height
 		}
+		wg.Add(1)
+		go func(startY, endY int) {
+			defer wg.Done()
+			for y := startY; y < endY; y++ {
+				copy(imgOut.Pix[y*imgOut.Stride:y*imgOut.Stride+width], img[y])
+			}
+		}(startY, endY)
 	}
+
+	wg.Wait()
 
 	file, err := os.Create(path)
 	if err != nil {
@@ -144,5 +207,7 @@ func SavePng(img Image, path string) error {
 	}
 	defer file.Close()
 
-	return png.Encode(file, imgOut)
+	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+
+	return encoder.Encode(file, imgOut)
 }
